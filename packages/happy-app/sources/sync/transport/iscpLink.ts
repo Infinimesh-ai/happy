@@ -67,7 +67,9 @@ export function createIscpPeerLink(options: IscpPeerLinkOptions): IscpLink {
             await peer.openSession(options.agentDeviceId, { timeoutMs: options.openTimeoutMs ?? 60_000 });
         },
         close: () => peer.stop(),
-        send: (payloadType, bytes) => peer.sendPayload(options.agentDeviceId, payloadType, bytes),
+        send: async (payloadType, bytes) => {
+            await peer.sendPayload(options.agentDeviceId, payloadType, bytes);
+        },
         onPayload: (callback) => {
             payloadCallback = callback;
         },

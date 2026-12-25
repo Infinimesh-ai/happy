@@ -40,6 +40,7 @@ import {
   utf8Decode,
   utf8Encode,
   type CryptoProvider,
+  type OutboundDisposition,
 } from '@slopus/iscp'
 
 import { logger } from '@/ui/logger'
@@ -54,6 +55,9 @@ import type { DaemonIscpService, SessionEventNotification, SessionLifecycleNotif
 import { WireResponder, type WireResponderDeps } from '@/iscp/wireResponder'
 
 export type { ProfilePeerStatus, ProfileSessionState } from '@/iscp/sessionInitiator'
+
+/** Payload types whose senders log the outcome themselves, with request context. */
+const CALLER_LOGGED_PAYLOAD_TYPES = new Set<string>([WIRE_RESPONSE_PAYLOAD_TYPE, WIRE_EVENT_PAYLOAD_TYPE])
 
 export interface DaemonIscpPeers {
   /** Profiles that came online. */
@@ -248,18 +252,44 @@ async function startProfilePeer(
           logger.debug('[ISCP PEER] events.subscribe', { profileId, peerDeviceId, view, subscriberCount: subscribedPeers.size })
         }
         const response = await responder.handle(request)
+        let disposition: OutboundDisposition
         try {
-          await peer.sendPayload(peerDeviceId, WIRE_RESPONSE_PAYLOAD_TYPE, utf8Encode(JSON.stringify(response)))
+          disposition = await peer.sendPayload(peerDeviceId, WIRE_RESPONSE_PAYLOAD_TYPE, utf8Encode(JSON.stringify(response)))
         } catch (error) {
           // P1 logging contract: response submission success/failure must be
           // distinguishable from "responder never answered".
           logger.debug('[ISCP PEER] wire response submit failed', { profileId, peerDeviceId, requestId: request.id, method: request.method, error })
           throw error
         }
-        logger.debug('[ISCP PEER] wire response submitted', { profileId, peerDeviceId, requestId: request.id, method: request.method, resultCode: response.ok ? 'ok' : response.error.code })
+        // "submitted" covers two different outcomes, told apart by the
+        // fields: a Relay receipt (receiptStatus), or a failed submission
+        // parked in the daemon's in-memory queue (queuedLocally, no
+        // receiptStatus). Neither says the phone received the response — a
+        // Relay receipt reports relay processing only.
+        logger.debug('[ISCP PEER] wire response submitted', {
+          profileId,
+          peerDeviceId,
+          requestId: request.id,
+          method: request.method,
+          resultCode: response.ok ? 'ok' : response.error.code,
+          ...disposition,
+        })
       })().catch((error) => {
         logger.debug('[ISCP PEER] wire request handling failed', { peerDeviceId, error })
       })
+    },
+    onOutboundDiagnostic: (event) => {
+      // Wire responses and event pushes log their first outcome at the call
+      // site with request context. Everything else is only visible here:
+      // handshake/manifest envelopes, and what later became of an envelope
+      // that was parked in the local queue.
+      if (event.event === 'submitted' && CALLER_LOGGED_PAYLOAD_TYPES.has(event.payloadType)) return
+      logger.debug('[ISCP PEER] outbound envelope', { profileId, ...event })
+    },
+    onDuplicateEnvelope: (event) => {
+      // An at-least-once Relay redelivers envelopes; replay protection drops
+      // the copy before decryption, so the request is not handled twice.
+      logger.debug('[ISCP PEER] duplicate envelope dropped', { profileId, ...event })
     },
     onConnectionState: (state) => {
       // READY fires every drain cycle (reference relay closes after drain);
@@ -298,9 +328,19 @@ async function startProfilePeer(
       },
     }
     for (const peerDeviceId of subscribedPeers) {
-      peer.sendPayload(peerDeviceId, WIRE_EVENT_PAYLOAD_TYPE, utf8Encode(JSON.stringify(event))).catch((error) => {
-        logger.debug('[ISCP PEER] lifecycle push failed', { peerDeviceId, error })
-      })
+      peer.sendPayload(peerDeviceId, WIRE_EVENT_PAYLOAD_TYPE, utf8Encode(JSON.stringify(event)))
+        .then((disposition) => {
+          logger.debug('[ISCP PEER] lifecycle push submitted', {
+            profileId,
+            peerDeviceId,
+            sessionId: notification.sessionId,
+            change: notification.change,
+            ...disposition,
+          })
+        })
+        .catch((error) => {
+          logger.debug('[ISCP PEER] lifecycle push failed', { peerDeviceId, error })
+        })
     }
   }
   deps.iscp.events.on('session-lifecycle', onSessionLifecycle)
@@ -313,8 +353,8 @@ async function startProfilePeer(
   const pushWireEvent = (event: SessionWireEvent, eventKind: string) => {
     for (const peerDeviceId of subscribedPeers) {
       peer.sendPayload(peerDeviceId, WIRE_EVENT_PAYLOAD_TYPE, utf8Encode(JSON.stringify(event)))
-        .then(() => {
-          logger.debug('[ISCP PEER] event push submitted', { profileId, peerDeviceId, sessionId: event.sessionId, seq: event.seq, eventKind, view })
+        .then((disposition) => {
+          logger.debug('[ISCP PEER] event push submitted', { profileId, peerDeviceId, sessionId: event.sessionId, seq: event.seq, eventKind, view, ...disposition })
         })
         .catch((error) => {
           // No retry here by design: the phone recovers via messages.pull

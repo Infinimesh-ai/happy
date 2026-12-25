@@ -13,7 +13,9 @@
  *   @slopus/happy-wire); all other payload types are gated until manifests
  *   have been exchanged;
  * - outbound offline queue: envelopes that fail to submit are queued and
- *   flushed once the relay is reachable again.
+ *   flushed once the relay is reachable again. The queue lives in process
+ *   memory only; `onOutboundDiagnostic` reports what happened to each
+ *   envelope (Relay receipt status, held locally, flushed, dropped).
  *
  * Handshake transport convention (documented Happy-layer choice): session
  * hello/ready objects are themselves signed public objects with no
@@ -37,6 +39,8 @@ import {
   SessionHelloSchema,
   SessionReopenSchema,
   SessionReadySchema,
+  type DeliveryReceipt,
+  type DeliveryReceiptStatus,
   type DeviceIdentity,
   type EnvelopeRoute,
   type RelayDescriptor,
@@ -65,6 +69,52 @@ export interface SessionDiagnosticEvent {
   cause?: string;
   attempt?: number;
   pendingCount?: number;
+}
+
+/**
+ * What happened to one outbound envelope. Metadata only.
+ *
+ * A Relay receipt reports relay processing, never end-to-end receipt
+ * (spec/relay.md): `delivered_to_connection` means the Relay wrote the
+ * envelope to a connection of the recipient, not that the peer application
+ * read it. `queuedLocally` means the submission failed and the envelope waits
+ * in this process's in-memory queue — the Relay may never have seen it, and
+ * it is lost if the process exits before the next successful flush.
+ */
+export interface OutboundDisposition {
+  messageId: string;
+  queuedLocally: boolean;
+  /** Present when the Relay answered the submission with a receipt. */
+  receiptStatus?: DeliveryReceiptStatus;
+}
+
+/** Metadata only. Never contains payloads, credentials, or signed objects. */
+export interface OutboundDiagnosticEvent {
+  /**
+   * - `submitted`: the Relay accepted the envelope on the first attempt.
+   * - `queued_locally`: submission failed; held in the in-memory queue.
+   * - `flushed`: a locally queued envelope was accepted by the Relay later.
+   * - `dropped`: a locally queued envelope was discarded without being sent.
+   */
+  event: 'submitted' | 'queued_locally' | 'flushed' | 'dropped';
+  messageId: string;
+  peerDeviceId: string;
+  sessionId: string;
+  payloadType: string;
+  receiptStatus?: DeliveryReceiptStatus;
+  /** Why the envelope was dropped. */
+  cause?: string;
+  /** Envelopes still waiting in the local queue after this event. */
+  pendingOutbound: number;
+}
+
+/** Metadata of an inbound envelope the replay protection refused. */
+export interface DuplicateEnvelopeEvent {
+  messageId: string;
+  peerDeviceId: string;
+  sessionId: string;
+  payloadType: string;
+  sequence: number;
 }
 
 interface PeerSession {
@@ -144,6 +194,15 @@ export interface IscpPeerOptions {
   onSessionReopen?: (request: SessionReopen) => void;
   /** Metadata only. Never contains signed objects, manifests, credentials, or plaintext. */
   onSessionDiagnostic?: (event: SessionDiagnosticEvent) => void;
+  /** Fires once per outbound envelope outcome (handshake and business alike). */
+  onOutboundDiagnostic?: (event: OutboundDiagnosticEvent) => void;
+  /**
+   * An inbound envelope repeated a sequence or nonce this session already
+   * accepted and was discarded before decryption. A Relay that delivers at
+   * least once makes this routine, so callers that set this hook get the
+   * envelope metadata here instead of a `ISCPENV002` through `onError`.
+   */
+  onDuplicateEnvelope?: (event: DuplicateEnvelopeEvent) => void;
   onConnectionState?: (state: RelayWsState) => void;
   onError?: (error: unknown) => void;
   now?: () => Date;
@@ -201,7 +260,20 @@ export class IscpPeer {
       onEnvelope: (envelope) => {
         this.inboundChain = this.inboundChain
           .then(() => this.handleEnvelope(envelope))
-          .catch((error) => opts.onError?.(error));
+          .catch((error) => {
+            if (opts.onDuplicateEnvelope !== undefined &&
+              error instanceof IscpError && error.code === IscpErrorCodes.ReplayDetected) {
+              opts.onDuplicateEnvelope({
+                messageId: envelope.message_id,
+                peerDeviceId: envelope.sender_device_id,
+                sessionId: envelope.session_id,
+                payloadType: envelope.payload_type,
+                sequence: envelope.sequence,
+              });
+              return;
+            }
+            opts.onError?.(error);
+          });
       },
       onStateChange: (state) => {
         opts.onConnectionState?.(state);
@@ -263,7 +335,7 @@ export class IscpPeer {
       event: 'tombstone',
       cause: 'local_close',
     });
-    this.dropQueuedSessionEnvelopes(session.sessionId);
+    this.dropQueuedSessionEnvelopes(session.sessionId, 'session_closed');
     const error = iscpError(IscpErrorCodes.SessionInvalid, 'session closed locally before peer became ready', { retryable: true });
     for (const waiter of session.readyWaiters.splice(0)) waiter.reject(error);
   }
@@ -395,13 +467,20 @@ export class IscpPeer {
       route: this.route(30),
       ciphertext: toBase64Url(utf8Encode(JSON.stringify(request))),
     };
-    await this.submit(envelope);
+    const receipt = await this.submit(envelope);
+    this.reportOutbound('submitted', envelope, { receiptStatus: receipt.status });
     this.opts.onSessionDiagnostic?.({ peerDeviceId, event: 'reopen_sent', cause });
     return requestId;
   }
 
-  /** Send a business payload. Forbidden before session.ready + manifest exchange. */
-  async sendPayload(peerDeviceId: string, payloadType: string, plaintext: Uint8Array): Promise<void> {
+  /**
+   * Send a business payload. Forbidden before session.ready + manifest exchange.
+   *
+   * Resolves when the Relay has answered the submission or the envelope has
+   * been placed in the local queue; the result says which, so callers can log
+   * a Relay receipt status instead of an undifferentiated "submitted".
+   */
+  async sendPayload(peerDeviceId: string, payloadType: string, plaintext: Uint8Array): Promise<OutboundDisposition> {
     if (HANDSHAKE_PAYLOAD_TYPES.has(payloadType)) {
       throw iscpError(IscpErrorCodes.EnvelopeInvalid, 'handshake payload types are reserved');
     }
@@ -418,7 +497,7 @@ export class IscpPeer {
       route: this.route(),
       plaintext,
     });
-    await this.submitOrQueue(envelope);
+    return this.submitOrQueue(envelope);
   }
 
   /** Retry queued envelopes (also runs automatically when the relay becomes READY). */
@@ -428,8 +507,11 @@ export class IscpPeer {
     try {
       while (this.outboundQueue.length > 0) {
         const envelope = this.outboundQueue[0];
-        await this.submit(envelope);
-        this.outboundQueue.shift();
+        const receipt = await this.submit(envelope);
+        // closeSession may have removed the envelope while the submit was in
+        // flight; only shift it if it is still at the head.
+        if (this.outboundQueue[0] === envelope) this.outboundQueue.shift();
+        this.reportOutbound('flushed', envelope, { receiptStatus: receipt.status });
       }
     } catch {
       // Leave remaining envelopes queued; next READY or send retries.
@@ -665,12 +747,31 @@ export class IscpPeer {
     return this.staleSessionIds.get(peerDeviceId)?.has(sessionId) ?? false;
   }
 
-  private dropQueuedSessionEnvelopes(sessionId: string): void {
+  private dropQueuedSessionEnvelopes(sessionId: string, cause: string): void {
     for (let index = this.outboundQueue.length - 1; index >= 0; index -= 1) {
-      if (this.outboundQueue[index]?.session_id === sessionId) {
+      const envelope = this.outboundQueue[index];
+      if (envelope?.session_id === sessionId) {
         this.outboundQueue.splice(index, 1);
+        this.reportOutbound('dropped', envelope, { cause });
       }
     }
+  }
+
+  private reportOutbound(
+    event: OutboundDiagnosticEvent['event'],
+    envelope: SecureEnvelope,
+    extra?: { receiptStatus?: DeliveryReceiptStatus; cause?: string },
+  ): void {
+    this.opts.onOutboundDiagnostic?.({
+      event,
+      messageId: envelope.message_id,
+      peerDeviceId: envelope.recipient_device_id,
+      sessionId: envelope.session_id,
+      payloadType: envelope.payload_type,
+      ...(extra?.receiptStatus !== undefined ? { receiptStatus: extra.receiptStatus } : {}),
+      ...(extra?.cause !== undefined ? { cause: extra.cause } : {}),
+      pendingOutbound: this.outboundQueue.length,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -736,29 +837,34 @@ export class IscpPeer {
     await this.submitOrQueue(envelope);
   }
 
-  private async submitOrQueue(envelope: SecureEnvelope): Promise<void> {
+  private async submitOrQueue(envelope: SecureEnvelope): Promise<OutboundDisposition> {
+    let receipt: DeliveryReceipt;
     try {
-      await this.submit(envelope);
+      receipt = await this.submit(envelope);
     } catch (error) {
       if (error instanceof IscpError && !error.retryable && error.code === IscpErrorCodes.AccessInvalid) {
         throw error;
       }
       this.outboundQueue.push(envelope);
+      this.reportOutbound('queued_locally', envelope);
       this.opts.onError?.(error);
+      return { messageId: envelope.message_id, queuedLocally: true };
     }
+    this.reportOutbound('submitted', envelope, { receiptStatus: receipt.status });
+    return { messageId: envelope.message_id, queuedLocally: false, receiptStatus: receipt.status };
   }
 
-  private async submit(envelope: SecureEnvelope): Promise<void> {
+  /** Returns the Relay receipt — relay processing only, never E2E receipt. */
+  private async submit(envelope: SecureEnvelope): Promise<DeliveryReceipt> {
     try {
-      await this.http.submitEnvelope(envelope, this.opts.device, this.accessToken);
+      return await this.http.submitEnvelope(envelope, this.opts.device, this.accessToken);
     } catch (error) {
       // Rotate only on a hard credential failure. Retryable ISCPACCESS001
       // (e.g. relay rate limiting) must NOT rotate: it would burn the
       // refresh pair and add more requests against the limiter.
       if (error instanceof IscpError && error.code === IscpErrorCodes.AccessInvalid && !error.retryable) {
         await this.rotateCredentials();
-        await this.http.submitEnvelope(envelope, this.opts.device, this.accessToken);
-        return;
+        return await this.http.submitEnvelope(envelope, this.opts.device, this.accessToken);
       }
       throw error;
     }

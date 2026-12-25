@@ -4,7 +4,7 @@ import { createNobleProvider } from './crypto/noble';
 import { utf8Decode, utf8Encode } from './encoding';
 import { IscpError } from './errors';
 import { createDevice, identityThumbprint, type Device } from './identity';
-import { IscpPeer } from './peer';
+import { IscpPeer, type DuplicateEnvelopeEvent, type OutboundDiagnosticEvent } from './peer';
 import { signObject } from './signing';
 import { SESSION_HELLO_TYPE, SESSION_READY_TYPE, TRUST_GRANT_TYPE, type DeviceIdentity, type RelayDescriptor, type TrustGrant } from './schemas';
 import { FakeRelay } from './testing/fakeRelay';
@@ -48,6 +48,8 @@ interface TestPeer {
   errors: unknown[];
   manifests: Array<{ from: string; manifest: unknown }>;
   sessionDiagnostics: Array<{ event: string; cause?: string; attempt?: number; pendingCount?: number }>;
+  outbound: OutboundDiagnosticEvent[];
+  duplicates: DuplicateEnvelopeEvent[];
 }
 
 function createTestPeer(
@@ -61,6 +63,8 @@ function createTestPeer(
     onSessionReopen?: (cause: string) => void;
     now?: () => Date;
     handshakeTTLSeconds?: number;
+    /** Route replay rejections to `duplicates` instead of `errors`. */
+    captureDuplicates?: boolean;
   },
 ): TestPeer {
   const device = opts?.device ?? createDevice(provider, { domainId: relay.domainId, deviceId });
@@ -73,6 +77,8 @@ function createTestPeer(
     errors: [],
     manifests: [],
     sessionDiagnostics: [],
+    outbound: [],
+    duplicates: [],
   };
   result.peer = new IscpPeer({
     device,
@@ -101,6 +107,10 @@ function createTestPeer(
       ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
       ...(event.pendingCount !== undefined ? { pendingCount: event.pendingCount } : {}),
     }),
+    onOutboundDiagnostic: (event) => result.outbound.push(event),
+    ...(opts?.captureDuplicates === true
+      ? { onDuplicateEnvelope: (event: DuplicateEnvelopeEvent) => result.duplicates.push(event) }
+      : {}),
     onError: (error) => {
       result.errors.push(error);
     },
@@ -384,6 +394,162 @@ describe('IscpPeer over an in-memory relay', () => {
       relay.redeliver(delivered!);
       await waitFor(() => beta.errors.some((e) => e instanceof IscpError && e.code === 'ISCPENV002'), 5000, 'replay rejection');
       expect(beta.received.length).toBe(1);
+    } finally {
+      alpha.peer.stop();
+      beta.peer.stop();
+    }
+  });
+
+  it('reports the Relay receipt status of each sent payload', async () => {
+    const relay = new FakeRelay();
+    const identities = new Map<string, DeviceIdentity>();
+    const issuer = createDevice(provider, { domainId: relay.domainId, deviceId: 'trust-local-signer' });
+    const alpha = createTestPeer(relay, 'device-alpha', identities, issuer);
+    const beta = createTestPeer(relay, 'device-beta', identities, issuer);
+    alpha.peer.start();
+    beta.peer.start();
+    try {
+      await alpha.peer.openSession('device-beta', { timeoutMs: 5000 });
+      await waitFor(() => beta.manifests.length > 0, 5000, 'manifest exchange');
+
+      // Recipient connected: the Relay wrote the envelope to its connection.
+      const online = await alpha.peer.sendPayload('device-beta', 'text', utf8Encode('{"text":"online"}'));
+      expect(online).toEqual({
+        messageId: expect.stringMatching(/^msg-/),
+        queuedLocally: false,
+        receiptStatus: 'delivered_to_connection',
+      });
+
+      // Recipient disconnected: the Relay stored it for the next connection.
+      beta.peer.stop();
+      const offline = await alpha.peer.sendPayload('device-beta', 'text', utf8Encode('{"text":"offline"}'));
+      expect(offline).toMatchObject({ queuedLocally: false, receiptStatus: 'queued' });
+
+      const texts = alpha.outbound.filter((event) => event.payloadType === 'text');
+      expect(texts).toEqual([
+        expect.objectContaining({ event: 'submitted', messageId: online.messageId, peerDeviceId: 'device-beta', receiptStatus: 'delivered_to_connection', pendingOutbound: 0 }),
+        expect.objectContaining({ event: 'submitted', messageId: offline.messageId, peerDeviceId: 'device-beta', receiptStatus: 'queued', pendingOutbound: 0 }),
+      ]);
+      // Handshake and manifest envelopes are reported through the same hook.
+      expect(alpha.outbound.map((event) => event.payloadType)).toEqual(
+        expect.arrayContaining([SESSION_HELLO_TYPE, SESSION_READY_TYPE, 'agent.capability.v1']),
+      );
+      expect(alpha.outbound.every((event) => event.event === 'submitted')).toBe(true);
+    } finally {
+      alpha.peer.stop();
+      beta.peer.stop();
+    }
+  });
+
+  it('tells a locally queued payload apart from a Relay receipt, then reports the flush', async () => {
+    const relay = new FakeRelay();
+    const identities = new Map<string, DeviceIdentity>();
+    const issuer = createDevice(provider, { domainId: relay.domainId, deviceId: 'trust-local-signer' });
+    const alpha = createTestPeer(relay, 'device-alpha', identities, issuer);
+    const beta = createTestPeer(relay, 'device-beta', identities, issuer);
+    alpha.peer.start();
+    beta.peer.start();
+    try {
+      await alpha.peer.openSession('device-beta', { timeoutMs: 5000 });
+      await waitFor(() => beta.manifests.length > 0, 5000, 'manifest exchange');
+      alpha.outbound.length = 0;
+
+      relay.offline = true;
+      const parked = await alpha.peer.sendPayload('device-beta', 'text', utf8Encode('{"text":"parked"}'));
+      // No receipt: the Relay never answered, so there is no status to report.
+      expect(parked).toEqual({ messageId: expect.stringMatching(/^msg-/), queuedLocally: true });
+      expect(alpha.outbound).toEqual([
+        expect.objectContaining({ event: 'queued_locally', messageId: parked.messageId, pendingOutbound: 1 }),
+      ]);
+      expect(alpha.outbound[0]).not.toHaveProperty('receiptStatus');
+
+      relay.offline = false;
+      await alpha.peer.flushQueue();
+      expect(alpha.outbound[1]).toMatchObject({
+        event: 'flushed',
+        messageId: parked.messageId,
+        receiptStatus: 'delivered_to_connection',
+        pendingOutbound: 0,
+      });
+      await waitFor(() => beta.received.some((m) => m.text.includes('parked')), 5000, 'flushed delivery');
+    } finally {
+      alpha.peer.stop();
+      beta.peer.stop();
+    }
+  });
+
+  it('reports locally queued payloads that closeSession discards unsent', async () => {
+    const relay = new FakeRelay();
+    const identities = new Map<string, DeviceIdentity>();
+    const issuer = createDevice(provider, { domainId: relay.domainId, deviceId: 'trust-local-signer' });
+    const alpha = createTestPeer(relay, 'device-alpha', identities, issuer);
+    const beta = createTestPeer(relay, 'device-beta', identities, issuer);
+    alpha.peer.start();
+    beta.peer.start();
+    try {
+      await alpha.peer.openSession('device-beta', { timeoutMs: 5000 });
+      await waitFor(() => beta.manifests.length > 0, 5000, 'manifest exchange');
+      relay.offline = true;
+      const parked = await alpha.peer.sendPayload('device-beta', 'text', utf8Encode('{"text":"never sent"}'));
+      alpha.outbound.length = 0;
+
+      alpha.peer.closeSession('device-beta');
+      expect(alpha.outbound).toEqual([
+        expect.objectContaining({ event: 'dropped', messageId: parked.messageId, cause: 'session_closed', pendingOutbound: 0 }),
+      ]);
+      expect(alpha.peer.pendingOutbound).toBe(0);
+    } finally {
+      alpha.peer.stop();
+      beta.peer.stop();
+    }
+  });
+
+  it('handles each envelope once when the Relay delivers everything twice', async () => {
+    const relay = new FakeRelay();
+    relay.deliverTwice = true;
+    const identities = new Map<string, DeviceIdentity>();
+    const issuer = createDevice(provider, { domainId: relay.domainId, deviceId: 'trust-local-signer' });
+    const alpha = createTestPeer(relay, 'device-alpha', identities, issuer, { captureDuplicates: true });
+    const beta = createTestPeer(relay, 'device-beta', identities, issuer, { captureDuplicates: true });
+    alpha.peer.start();
+    beta.peer.start();
+    try {
+      await waitFor(() => alpha.peer.connectionState === 'READY' && beta.peer.connectionState === 'READY', 5000, 'both peers READY');
+      // Hello, ready and manifest all arrive twice during the handshake.
+      await alpha.peer.openSession('device-beta', { timeoutMs: 5000 });
+      await waitFor(() => beta.manifests.length > 0, 5000, 'manifest exchange');
+      const sessionId = alpha.peer.sessionStatus('device-beta')!.sessionId;
+
+      const first = await alpha.peer.sendPayload('device-beta', 'text', utf8Encode('{"text":"one"}'));
+      const second = await beta.peer.sendPayload('device-alpha', 'text', utf8Encode('{"text":"two"}'));
+      const third = await alpha.peer.sendPayload('device-beta', 'text', utf8Encode('{"text":"three"}'));
+      await waitFor(
+        () => beta.duplicates.some((d) => d.messageId === third.messageId) && alpha.duplicates.some((d) => d.messageId === second.messageId),
+        5000,
+        'duplicate copies processed',
+      );
+
+      // Each payload reached the application exactly once, in order.
+      expect(beta.received.map((m) => m.text)).toEqual(['{"text":"one"}', '{"text":"three"}']);
+      expect(alpha.received.map((m) => m.text)).toEqual(['{"text":"two"}']);
+      expect(alpha.manifests).toHaveLength(1);
+      expect(beta.manifests).toHaveLength(1);
+
+      // The copies were dropped by replay protection and reported as metadata.
+      expect(beta.duplicates).toEqual(expect.arrayContaining([
+        expect.objectContaining({ messageId: first.messageId, peerDeviceId: 'device-alpha', sessionId, payloadType: 'text' }),
+        expect.objectContaining({ messageId: third.messageId, peerDeviceId: 'device-alpha', sessionId, payloadType: 'text' }),
+      ]));
+      expect(alpha.errors).toEqual([]);
+      expect(beta.errors).toEqual([]);
+
+      // The duplicated handshake did not replace, close or re-create the session.
+      for (const peer of [alpha, beta]) {
+        expect(peer.sessionDiagnostics.filter((d) => d.event === 'create')).toHaveLength(1);
+        expect(peer.sessionDiagnostics.some((d) => d.event === 'replace' || d.event === 'tombstone')).toBe(false);
+      }
+      expect(alpha.peer.sessionStatus('device-beta')).toMatchObject({ sessionId, ready: true, manifestExchanged: true });
+      expect(beta.peer.sessionStatus('device-alpha')).toMatchObject({ sessionId, ready: true, manifestExchanged: true });
     } finally {
       alpha.peer.stop();
       beta.peer.stop();

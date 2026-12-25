@@ -34,15 +34,28 @@ export interface RelayWsBackoff {
   /** 0..1 random jitter fraction. */
   jitter: number;
   /**
-   * Zombie-socket watchdog: if no message arrives for this long the socket is
+   * Zombie-socket watchdog: if nothing arrives for this long the socket is
    * abandoned and the loop reconnects. Needed because some WebSocket
    * implementations (observed with Node's undici under concurrent relay
    * connections) emit `error` without a following `close`, leaving a
-   * half-dead socket that would otherwise stall delivery forever. The
-   * reference relay drains and closes every poll cycle, so a healthy
-   * connection never sits silent this long.
+   * half-dead socket that would otherwise stall delivery forever.
+   *
+   * "Nothing" means no relay message and, on sockets that report control
+   * frames (see RawWebSocket), no ping or pong either. The reference relay
+   * drains and closes every poll cycle, so its connections never sit silent
+   * this long. A relay that keeps the connection open after `drained` sends
+   * no messages while the queue is empty: on a socket that hides control
+   * frames, such a connection is abandoned and re-established every
+   * `idleTimeoutMs` even when the relay pings it.
    */
   idleTimeoutMs: number;
+  /**
+   * How often to send a ping on sockets that can (see RawWebSocket). The
+   * relay's pong is what keeps an idle, healthy connection from tripping the
+   * watchdog, whether or not the relay sends pings of its own. Must be well
+   * below `idleTimeoutMs`. 0 disables. Ignored on sockets that cannot ping.
+   */
+  keepaliveIntervalMs: number;
 }
 
 const DEFAULT_BACKOFF: RelayWsBackoff = {
@@ -52,6 +65,7 @@ const DEFAULT_BACKOFF: RelayWsBackoff = {
   factor: 2,
   jitter: 0.2,
   idleTimeoutMs: 60_000,
+  keepaliveIntervalMs: 20_000,
 };
 
 export interface RelayWsClientOptions {
@@ -140,11 +154,17 @@ export class RelayWsClient {
     this.socket = socket;
     let drained = false;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+    const stopKeepalive = () => {
+      if (keepaliveTimer !== null) clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    };
     const abandonIfIdle = () => {
       if (this.socket !== socket) return;
       // Half-dead socket (error without close, or a silent peer): abandon it
       // and reconnect. A late onclose from the old socket is ignored by the
       // identity checks below.
+      stopKeepalive();
       this.socket = null;
       try {
         socket.close();
@@ -158,6 +178,26 @@ export class RelayWsClient {
       idleTimer = setTimeout(abandonIfIdle, this.backoff.idleTimeoutMs);
     };
     armIdleTimer();
+    // A ping from the relay or a pong to ours proves the connection is alive
+    // just as a message does.
+    const onControlFrame = () => {
+      if (this.socket === socket) armIdleTimer();
+    };
+    socket.on?.('ping', onControlFrame);
+    socket.on?.('pong', onControlFrame);
+    if (typeof socket.ping === 'function' && this.backoff.keepaliveIntervalMs > 0) {
+      keepaliveTimer = setInterval(() => {
+        if (this.socket !== socket) {
+          stopKeepalive();
+          return;
+        }
+        try {
+          socket.ping?.();
+        } catch {
+          // Not open yet, or already closing. The idle timer decides.
+        }
+      }, this.backoff.keepaliveIntervalMs);
+    }
     socket.onopen = () => {
       if (this.socket === socket) this.setState('CONNECTED');
     };
@@ -178,6 +218,7 @@ export class RelayWsClient {
         clearTimeout(idleTimer);
         idleTimer = null;
       }
+      stopKeepalive();
       if (this.socket !== socket) return;
       this.socket = null;
       this.scheduleReconnect(drained);

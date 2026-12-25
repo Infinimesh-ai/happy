@@ -12,6 +12,17 @@ export interface RawWebSocket {
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: unknown) => void) | null;
   onclose: ((event: unknown) => void) | null;
+  /**
+   * Protocol-level control frames (RFC 6455 ping/pong), optional.
+   *
+   * The browser-style WebSocket (React Native, browsers, Node's global)
+   * answers a peer's ping by itself and shows the application neither the
+   * ping nor the pong, and it cannot send a ping. The `ws` package has both
+   * members. RelayWsClient uses them when present to tell an idle connection
+   * from a dead one.
+   */
+  ping?(): void;
+  on?(event: 'ping' | 'pong', listener: () => void): unknown;
 }
 
 export type WebSocketFactory = (url: string) => RawWebSocket | Promise<RawWebSocket>;

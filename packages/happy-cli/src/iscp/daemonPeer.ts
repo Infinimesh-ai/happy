@@ -52,6 +52,7 @@ import {
   type ProfileSessionState,
 } from '@/iscp/sessionInitiator'
 import type { DaemonIscpService, SessionEventNotification, SessionLifecycleNotification, TextViewEventNotification } from '@/iscp/daemonIscp'
+import { daemonRelayWebSocketFactory } from '@/iscp/relaySocket'
 import { WireResponder, type WireResponderDeps } from '@/iscp/wireResponder'
 
 export type { ProfilePeerStatus, ProfileSessionState } from '@/iscp/sessionInitiator'
@@ -162,10 +163,14 @@ async function startProfilePeer(
       accessToken: bundle.access_credential.token,
       refreshToken: bundle.refresh_credential.token,
     },
-    // The reference relay closes after every drain (sub-second cycles), so a
-    // silent socket is dead after seconds, not the generic 60s default —
-    // keep the daemon reachable across app reconnects.
-    wsBackoff: { idleTimeoutMs: 15_000 },
+    // A socket with no sign of life is dead after seconds, not the generic
+    // 60s default — keep the daemon reachable across app reconnects. The
+    // reference relay closes after every drain (sub-second cycles); a relay
+    // that holds the connection open is silent while the queue is empty, so
+    // the daemon pings it and counts ping/pong frames as life. That needs
+    // the `ws` socket (see relaySocket.ts).
+    wsFactory: daemonRelayWebSocketFactory,
+    wsBackoff: { idleTimeoutMs: 15_000, keepaliveIntervalMs: 5_000 },
     // The control phone may be offline while this daemon remains healthy.
     // Keep public handshakes short-lived so Relay drain cannot replay minutes
     // of obsolete initial attempts when the phone returns.

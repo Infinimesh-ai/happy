@@ -75,6 +75,12 @@ export class FakeRelay {
   readonly domainId = 'local';
   /** When true, envelope submission fails with a retryable error (network outage simulation). */
   offline = false;
+  /**
+   * When true, every envelope reaches its recipient twice with the same
+   * message id — what a Relay that delivers at least once does when it
+   * cannot confirm the first write.
+   */
+  deliverTwice = false;
   readonly revokedDevices = new Set<string>();
   readonly submitted: SecureEnvelope[] = [];
   private readonly queues = new Map<string, SecureEnvelope[]>();
@@ -121,14 +127,16 @@ export class FakeRelay {
         return jsonResponse(403, wireError('ISCPACCESS001', 'access credential does not match envelope sender'));
       }
       this.submitted.push(envelope);
-      this.enqueue(envelope);
+      const live = this.enqueue(envelope);
+      if (this.deliverTwice) this.enqueue(envelope);
       return jsonResponse(202, {
         type: 'iscp.delivery_receipt.v2',
         receipt_id: `receipt-${envelope.message_id}`,
         message_id: envelope.message_id,
         domain_id: envelope.domain_id,
         relay_id: this.relayId,
-        status: 'queued',
+        // Written to a READY connection, or stored for the next one.
+        status: live ? 'delivered_to_connection' : 'queued',
         issued_at: new Date().toISOString(),
       });
     }
@@ -182,16 +190,18 @@ export class FakeRelay {
     }
   }
 
-  private enqueue(envelope: SecureEnvelope): void {
+  /** Returns true when the envelope went straight to a live connection. */
+  private enqueue(envelope: SecureEnvelope): boolean {
     const recipient = envelope.recipient_device_id;
     const socket = this.sockets.get(recipient);
     if (socket && !socket.closed) {
       // Live push once a connection is READY (spec behavior).
       socket.push({ state: 'message', message_id: envelope.message_id, envelope });
-      return;
+      return true;
     }
     const queue = this.queues.get(recipient) ?? [];
     queue.push(envelope);
     this.queues.set(recipient, queue);
+    return false;
   }
 }
